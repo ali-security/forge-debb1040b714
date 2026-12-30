@@ -1,4 +1,5 @@
 var ASSERT = require('assert');
+var ASN1 = require('../../lib/asn1');
 var PKI = require('../../lib/pki');
 
 (function() {
@@ -124,6 +125,36 @@ var PKI = require('../../lib/pki');
       ASSERT.equal(csr.publicKey.e.toString(16), '10001');
       ASSERT.equal(csr.publicKey.n.toString(16).toUpperCase(), 'A454CEB00C6E28928C06189773D6B0EACDC18D15B5E9A0459734B7BFB71655A9D5EF2E200DCAC5915963CEF9C28D103AF0FE01D36FE7E627A248333A2F371774F8C9EC01491D1388EDCF6B8B4BE02EC2CD69E1625882FE8C24E5B1C25741CB91851617ACFB2F1DC7CA1A3194A9AB1F24923CF6512CAA7B29CC316E315CD847E1415DB523BDD9D66086E8C129EDC376A816D03F238C36301489B396B3824911D5235A19BCE84666F7EA9F8292F9B65A5909EFA45F24AB293A79EA632C7D2390BE5A25A513BCA4FF40523684A918A4099EF8E48FFD5BB74734F528CB19165798D10F0713EECEB9DBE2FAA31B68A95397A60DBCB802F491465031AF3091850A6623');
       ASSERT.ok(csr.verify());
+    });
+
+    it('should verify the received bytes of a request', function() {
+      // see GHSA-4f24-j528-49r3
+      var keys = {
+        privateKey: PKI.privateKeyFromPem(_pem.privateKey),
+        publicKey: PKI.publicKeyFromPem(_pem.publicKey)
+      };
+      var csr = PKI.createCertificationRequest();
+      csr.publicKey = keys.publicKey;
+      csr.setSubject([{name: 'commonName', value: 'a'}]);
+      csr.sign(keys.privateKey);
+      var parts = PKI.certificationRequestToAsn1(csr).value.map(function(obj) {
+        return ASN1.toDer(obj).getBytes();
+      });
+      function _sequence(der) {
+        return '\x30\x82' +
+          String.fromCharCode(der.length >> 8, der.length & 0xFF) + der;
+      }
+      function _verify(info) {
+        var obj = ASN1.fromDer(_sequence(info + parts[1] + parts[2]));
+        var verified = PKI.certificationRequestFromAsn1(obj).verify();
+        ASSERT.equal(
+          PKI.certificationRequestFromAsn1(obj, true).verify(), verified);
+        return verified;
+      }
+      ASSERT.equal(_verify(parts[0]), true);
+      // version 0 as 0000
+      var info = parts[0].slice(parts[0].indexOf('\x02\x01\x00') + 3);
+      ASSERT.equal(_verify(_sequence('\x02\x02\x00\x00' + info)), false);
     });
   });
 })();
