@@ -1845,6 +1845,908 @@ var UTIL = require('../../lib/util');
     });
   });
 
+  describe('nameConstraints', function() {
+    var keys = {
+      privateKey: PKI.privateKeyFromPem(_pem.privateKey),
+      publicKey: PKI.publicKeyFromPem(_pem.publicKey)
+    };
+    var serialNumber = 0;
+
+    // creates a certificate, round-tripped through PEM unless options.raw
+    // options: subject, issuer (attribute arrays), ca, extensions, raw
+    function issue(options) {
+      var cert = PKI.createCertificate();
+      cert.publicKey = keys.publicKey;
+      cert.serialNumber = '0' + (++serialNumber);
+      cert.validity.notBefore = new Date();
+      cert.validity.notAfter = new Date();
+      cert.validity.notAfter.setFullYear(
+        cert.validity.notBefore.getFullYear() + 1);
+      cert.setSubject(options.subject);
+      cert.setIssuer(options.issuer);
+      var extensions = (options.extensions || []).slice();
+      if(options.ca) {
+        extensions.push(
+          {name: 'basicConstraints', cA: true},
+          {name: 'keyUsage', keyCertSign: true, cRLSign: true});
+      }
+      cert.setExtensions(extensions);
+      cert.sign(keys.privateKey, MD.sha256.create());
+      if(options.raw) {
+        return cert;
+      }
+      return PKI.certificateFromPem(PKI.certificateToPem(cert));
+    }
+
+    function dn(cn, o) {
+      var attrs = [];
+      if(o) {
+        attrs.push({name: 'organizationName', value: o});
+      }
+      attrs.push({name: 'commonName', value: cn});
+      return attrs;
+    }
+
+    // GeneralName: type 4 takes an attribute array, 7 takes [ip, mask]
+    function generalName(type, value) {
+      if(type === 4) {
+        var tmp = PKI.createCertificate();
+        tmp.setSubject(value);
+        return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, 4, true, [
+          PKI.distinguishedNameToAsn1(tmp.subject)]);
+      }
+      if(type === 7) {
+        value = UTIL.bytesFromIP(value[0]) + UTIL.bytesFromIP(value[1]);
+      }
+      if(type === 0) {
+        // otherName: type-id OID, [0] EXPLICIT value
+        return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, 0, true, [
+          ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.OID, false,
+            ASN1.oidToDer('1.3.6.1.4.1.311.20.2.3').getBytes()),
+          ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, 0, true, [
+            ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.UTF8, false, value)
+          ])
+        ]);
+      }
+      return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, type, false, value);
+    }
+
+    // subtrees are [type, value] pairs
+    function nameConstraints(permitted, excluded, critical) {
+      function subtrees(tag, list) {
+        var trees = [];
+        for(var i = 0; i < list.length; ++i) {
+          trees.push(ASN1.create(
+            ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+            [generalName(list[i][0], list[i][1])]));
+        }
+        return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, tag, true, trees);
+      }
+      var seq = [];
+      if(permitted && permitted.length > 0) {
+        seq.push(subtrees(0, permitted));
+      }
+      if(excluded && excluded.length > 0) {
+        seq.push(subtrees(1, excluded));
+      }
+      return {
+        id: '2.5.29.30',
+        critical: !!critical,
+        value: ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true, seq)
+      };
+    }
+
+    function san(altNames) {
+      return {name: 'subjectAltName', altNames: altNames};
+    }
+
+    var rootDn = dn('Root');
+    var root = issue({subject: rootDn, issuer: rootDn, ca: true});
+    var caStore = PKI.createCaStore([root]);
+
+    // root -> intermediate (with the given extensions) -> leaf
+    function verifyLeaf(caExtensions, leafSubject, leafExtensions, options) {
+      var ca = issue({
+        subject: dn('CA'), issuer: rootDn, ca: true, extensions: caExtensions
+      });
+      var leaf = issue({
+        subject: leafSubject, issuer: dn('CA'), extensions: leafExtensions
+      });
+      return PKI.verifyCertificateChain(caStore, [leaf, ca], options);
+    }
+
+    function getError(fn) {
+      try {
+        fn();
+      } catch(e) {
+        return e;
+      }
+      throw new Error('Expected verification to fail.');
+    }
+
+    it('should parse permitted and excluded subtrees', function() {
+      var cert = issue({
+        subject: dn('CA'), issuer: rootDn, ca: true, extensions: [
+          nameConstraints(
+            [[2, '.example.com'], [7, ['10.0.0.0', '255.0.0.0']],
+              [4, dn('x', 'Good').slice(0, 1)]],
+            [[1, 'bad@example.com']])
+        ]
+      });
+      var ext = cert.getExtension('nameConstraints');
+      ASSERT.equal(ext.id, '2.5.29.30');
+      ASSERT.equal(ext.permittedSubtrees.length, 3);
+      ASSERT.deepEqual(
+        {type: ext.permittedSubtrees[0].type,
+          value: ext.permittedSubtrees[0].value},
+        {type: 2, value: '.example.com'});
+      ASSERT.equal(ext.permittedSubtrees[1].type, 7);
+      ASSERT.equal(ext.permittedSubtrees[1].value.length, 8);
+      ASSERT.equal(ext.permittedSubtrees[2].attributes[0].value, 'Good');
+      ASSERT.equal(ext.excludedSubtrees.length, 1);
+      ASSERT.equal(ext.excludedSubtrees[0].type, 1);
+      ASSERT.equal(ext.excludedSubtrees[0].value, 'bad@example.com');
+      ASSERT.equal(ext.unsupportedSubtreeRange, false);
+    });
+
+    it('should reject a dNSName outside a permitted subtree', function() {
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([[2, '.example.com']])],
+          dn('evil.com'), [san([{type: 2, value: 'evil.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.message,
+        'Certificate subject name is not permitted by a name constraint.');
+      ASSERT.equal(err.nameValue, 'evil.com');
+      ASSERT.equal(err.nameType, 'dNSName');
+    });
+
+    it('should accept a dNSName inside a permitted subtree', function() {
+      ASSERT.equal(verifyLeaf([nameConstraints([[2, '.example.com']])],
+        dn('www.example.com'), [san([{type: 2, value: 'www.example.com'}])]),
+      true);
+      // base without leading period matches itself and subdomains
+      ASSERT.equal(verifyLeaf([nameConstraints([[2, 'example.com']])],
+        dn('leaf'), [san([{type: 2, value: 'example.com'},
+          {type: 2, value: 'a.b.EXAMPLE.com'}])]), true);
+      // but not a name that only shares a suffix
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[2, 'example.com']])],
+          dn('leaf'), [san([{type: 2, value: 'badexample.com'}])]);
+      }).nameValue, 'badexample.com');
+    });
+
+    it('should support a critical nameConstraints extension', function() {
+      ASSERT.equal(verifyLeaf(
+        [nameConstraints([[2, '.example.com']], [], true)],
+        dn('www.example.com'), [san([{type: 2, value: 'www.example.com'}])]),
+      true);
+      // deprecated 2.5.29.11 is still an unsupported critical extension
+      var err = getError(function() {
+        verifyLeaf([{id: '2.5.29.11', critical: true, value: ASN1.create(
+          ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true, [])}],
+        dn('leaf'), []);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+    });
+
+    it('should reject a dNSName inside an excluded subtree', function() {
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([], [[2, 'bad.example.com']])],
+          dn('bad.example.com'), [san([{type: 2, value: 'bad.example.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.message,
+        'Certificate subject name is excluded by a name constraint.');
+      ASSERT.equal(err.nameValue, 'bad.example.com');
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'bad.example.com']])],
+        dn('good.example.com'), [san([{type: 2, value: 'good.example.com'}])]),
+      true);
+    });
+
+    it('should check a subject emailAddress as an rfc822Name', function() {
+      var subject = dn('leaf');
+      subject.push({name: 'emailAddress', value: 'user@evil.com'});
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([[1, 'example.com']])], subject, []);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.nameValue, 'user@evil.com');
+      ASSERT.equal(err.nameType, 'rfc822Name');
+
+      subject = dn('leaf');
+      subject.push({name: 'emailAddress', value: 'user@example.com'});
+      ASSERT.equal(verifyLeaf([nameConstraints([[1, 'example.com']])],
+        subject, [san([{type: 1, value: 'other@example.com'}])]), true);
+      // host constraint does not include subdomains without a leading period
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[1, 'example.com']])], dn('leaf'),
+          [san([{type: 1, value: 'user@mail.example.com'}])]);
+      }).nameValue, 'user@mail.example.com');
+      ASSERT.equal(verifyLeaf([nameConstraints([[1, '.example.com']])],
+        dn('leaf'), [san([{type: 1, value: 'user@mail.example.com'}])]), true);
+      // mailbox constraint
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([], [[1, 'bad@example.com']])],
+          dn('leaf'), [san([{type: 1, value: 'bad@EXAMPLE.com'}])]);
+      }).message, 'Certificate subject name is excluded by a name constraint.');
+    });
+
+    it('should check the host of a uniformResourceIdentifier', function() {
+      ASSERT.equal(verifyLeaf([nameConstraints([[6, '.example.com']])],
+        dn('leaf'),
+        [san([{type: 6, value: 'https://u@www.example.com:8443/x'}])]),
+      true);
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[6, '.example.com']])], dn('leaf'),
+          [san([{type: 6, value: 'https://evil.com/.example.com'}])]);
+      }).nameType, 'uniformResourceIdentifier');
+    });
+
+    it('should check iPAddress subtrees', function() {
+      var ext = [nameConstraints([[7, ['10.0.0.0', '255.0.0.0']]])];
+      ASSERT.equal(verifyLeaf(ext, dn('leaf'),
+        [san([{type: 7, ip: '10.1.2.3'}])]), true);
+      var err = getError(function() {
+        verifyLeaf(ext, dn('leaf'), [san([{type: 7, ip: '192.168.1.1'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.nameValue, '192.168.1.1');
+      ASSERT.equal(err.nameType, 'iPAddress');
+      // an IPv6 address is not within an IPv4 permitted subtree
+      ASSERT.equal(getError(function() {
+        verifyLeaf(ext, dn('leaf'), [san([{type: 7, ip: '::1'}])]);
+      }).nameType, 'iPAddress');
+    });
+
+    it('should check directoryName subtrees', function() {
+      var ext = [nameConstraints([[4, [
+        {name: 'organizationName', value: 'Good'}]]])];
+      ASSERT.equal(verifyLeaf(ext, dn('leaf', 'Good'), []), true);
+      var err = getError(function() {
+        verifyLeaf(ext, dn('leaf', 'Evil'), []);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.nameValue, 'O=Evil, CN=leaf');
+      ASSERT.equal(err.nameType, 'directoryName');
+    });
+
+    it('should fail closed on unsupported subtrees of a name type',
+      function() {
+        var ext = [nameConstraints([[0, 'user@example.com'],
+          [2, '.example.com']])];
+        var err = getError(function() {
+          verifyLeaf(ext, dn('leaf'), [san([
+            {type: 0, value: [ASN1.create(ASN1.Class.UNIVERSAL,
+              ASN1.Type.OID, false,
+              ASN1.oidToDer('1.3.6.1.4.1.311.20.2.3').getBytes())]},
+            {type: 2, value: 'www.example.com'}])]);
+        });
+        ASSERT.equal(err.error,
+          PKI.certificateError.unsupported_certificate);
+        ASSERT.equal(err.nameType, 'otherName');
+        ASSERT.ok(err.message.indexOf('otherName') !== -1);
+        // subtrees only apply to names of the same type
+        ASSERT.equal(verifyLeaf(ext, dn('leaf'),
+          [san([{type: 2, value: 'www.example.com'}])]), true);
+      });
+
+    it('should fail closed on subtrees with a maximum', function() {
+      var subtree = ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+        [generalName(2, '.example.com'),
+          ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, 1, false,
+            ASN1.integerToDer(1).getBytes())]);
+      var ext = {id: '2.5.29.30', value: ASN1.create(
+        ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true, [
+          ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, 0, true, [subtree])])};
+      var err = getError(function() {
+        verifyLeaf([ext], dn('leaf'),
+          [san([{type: 2, value: 'www.example.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      // not when there is no dNSName
+      ASSERT.equal(verifyLeaf([ext], dn('leaf'),
+        [san([{type: 7, ip: '10.0.0.1'}])]), true);
+    });
+
+    it('should skip self-issued intermediates but not others', function() {
+      // root -> ca1 (constraints) -> ca1 (self-issued) -> ca2 -> leaf
+      var ext = [nameConstraints([[4, [
+        {name: 'organizationName', value: 'Good'}]]])];
+      function chain(ca2Subject, leafSubject) {
+        var ca1 = issue({
+          subject: dn('CA1'), issuer: rootDn, ca: true, extensions: ext
+        });
+        var ca1self = issue({subject: dn('CA1'), issuer: dn('CA1'), ca: true});
+        var ca2 = issue({subject: ca2Subject, issuer: dn('CA1'), ca: true});
+        var leaf = issue({subject: leafSubject, issuer: ca2Subject});
+        return [leaf, ca2, ca1self, ca1];
+      }
+      // ca1 is outside its own constraints and ca1self is self-issued
+      ASSERT.equal(PKI.verifyCertificateChain(caStore,
+        chain(dn('CA2', 'Good'), dn('leaf', 'Good'))), true);
+      // ca2 is not self-issued so the constraints apply to it
+      var depths = [];
+      var err = getError(function() {
+        PKI.verifyCertificateChain(caStore,
+          chain(dn('CA2'), dn('leaf', 'Good')), function(vfd, depth) {
+            if(vfd !== true) {
+              depths.push(depth);
+            }
+            return vfd;
+          });
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.nameValue, 'CN=CA2');
+      ASSERT.deepEqual(depths, [1]);
+    });
+
+    it('should apply constraints of a trust anchor', function() {
+      var anchorDn = dn('Anchor');
+      var anchor = issue({
+        subject: anchorDn, issuer: anchorDn, ca: true,
+        extensions: [nameConstraints([[2, '.example.com']])]
+      });
+      var store = PKI.createCaStore([anchor]);
+      var good = issue({subject: dn('leaf'), issuer: anchorDn,
+        extensions: [san([{type: 2, value: 'www.example.com'}])]});
+      var bad = issue({subject: dn('leaf'), issuer: anchorDn,
+        extensions: [san([{type: 2, value: 'evil.com'}])]});
+      ASSERT.equal(PKI.verifyCertificateChain(store, [good]), true);
+      ASSERT.equal(getError(function() {
+        PKI.verifyCertificateChain(store, [bad]);
+      }).nameValue, 'evil.com');
+      // also when the anchor is included in the chain
+      ASSERT.equal(getError(function() {
+        PKI.verifyCertificateChain(store, [bad, anchor]);
+      }).nameValue, 'evil.com');
+    });
+
+    it('should apply constraints of a trust anchor to self-issued certificates',
+      function() {
+        // see GHSA-m29p-c7xq-xwj3 and PoC in /tests/pocs/
+        var anchorDn = dn('Anchor');
+        // the anchor's own name is outside its constraints
+        var anchor = issue({
+          subject: anchorDn, issuer: anchorDn, ca: true,
+          extensions: [nameConstraints([[2, '.example.com']]),
+            san([{type: 2, value: 'anchor.test'}])]
+        });
+        var store = PKI.createCaStore([anchor]);
+        // self-issued CA certificate signed by the anchor (key rollover)
+        var rollover = issue({subject: anchorDn, issuer: anchorDn, ca: true});
+        var good = issue({subject: dn('leaf'), issuer: anchorDn,
+          extensions: [san([{type: 2, value: 'www.example.com'}])]});
+        var bad = issue({subject: dn('leaf'), issuer: anchorDn,
+          extensions: [san([{type: 2, value: 'evil.com'}])]});
+        ASSERT.equal(PKI.verifyCertificateChain(store, [good, rollover]), true);
+        ASSERT.equal(getError(function() {
+          PKI.verifyCertificateChain(store, [bad, rollover]);
+        }).nameValue, 'evil.com');
+        // final certificate with the anchor's name
+        var badSelfIssued = issue({subject: anchorDn, issuer: anchorDn,
+          extensions: [san([{type: 2, value: 'evil.com'}])]});
+        ASSERT.equal(getError(function() {
+          PKI.verifyCertificateChain(store, [badSelfIssued]);
+        }).nameValue, 'evil.com');
+        // the anchor itself is not checked against its own constraints
+        ASSERT.equal(PKI.verifyCertificateChain(store, [anchor]), true);
+        ASSERT.equal(PKI.verifyCertificateChain(store, [good, anchor]), true);
+      });
+
+    it('should enforce in-memory certificate extensions', function() {
+      var ca = issue({
+        subject: dn('CA'), issuer: rootDn, ca: true, raw: true,
+        extensions: [nameConstraints([[2, '.example.com']])]
+      });
+      var leaf = issue({subject: dn('leaf'), issuer: dn('CA'), raw: true,
+        extensions: [san([{type: 2, value: 'evil.com'}])]});
+      ASSERT.equal(getError(function() {
+        PKI.verifyCertificateChain(caStore, [leaf, ca]);
+      }).nameValue, 'evil.com');
+    });
+
+    it('should let the verify callback override a violation', function() {
+      ASSERT.equal(verifyLeaf([nameConstraints([[2, '.example.com']])],
+        dn('leaf'), [san([{type: 2, value: 'evil.com'}])],
+        {verify: function() {
+          return true;
+        }}), true);
+    });
+
+    // see GHSA-3cc4-3294-vgjf and PoC in /tests/pocs/
+    it('should check host name common names of an end entity', function() {
+      var ext = [nameConstraints([[2, '.example.com']])];
+      // the PoC: no subjectAltName
+      var err = getError(function() {
+        verifyLeaf(ext, dn('evil.com'), []);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.bad_certificate);
+      ASSERT.equal(err.nameValue, 'evil.com');
+      ASSERT.equal(err.nameType, 'dNSName');
+      // a subjectAltName without a dNSName
+      ASSERT.equal(getError(function() {
+        verifyLeaf(ext, dn('evil.com'), [san([{type: 7, ip: '10.0.0.1'}])]);
+      }).nameValue, 'evil.com');
+      // every commonName
+      ASSERT.equal(getError(function() {
+        verifyLeaf(ext, [{name: 'commonName', value: 'www.example.com'},
+          {name: 'commonName', value: 'a_b.evil.com'}], []);
+      }).nameValue, 'a_b.evil.com');
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([], [[2, 'bad.example.com']])],
+          dn('bad.example.com'), []);
+      }).message, 'Certificate subject name is excluded by a name constraint.');
+      ASSERT.equal(verifyLeaf(ext, dn('www.example.com'), []), true);
+      // not common names that are not host names
+      ASSERT.equal(verifyLeaf(ext, dn('John Smith'), []), true);
+      ASSERT.equal(verifyLeaf(ext, dn('evil'), []), true);
+      ASSERT.equal(verifyLeaf(ext, dn('-evil.com'), []), true);
+      ASSERT.equal(verifyLeaf(ext, dn('evil..com'), []), true);
+      // not when there is a dNSName
+      ASSERT.equal(verifyLeaf(ext, dn('evil.com'),
+        [san([{type: 2, value: 'www.example.com'}])]), true);
+      // not for CAs
+      var anchorDn = dn('Anchor');
+      var anchor = issue({
+        subject: anchorDn, issuer: anchorDn, ca: true, extensions: ext
+      });
+      var ca = issue({subject: dn('evil.com'), issuer: anchorDn, ca: true});
+      var leaf = issue({subject: dn('leaf'), issuer: dn('evil.com'),
+        extensions: [san([{type: 2, value: 'www.example.com'}])]});
+      ASSERT.equal(PKI.verifyCertificateChain(
+        PKI.createCaStore([anchor]), [leaf, ca]), true);
+    });
+
+    it('should compare directoryNames ignoring case and spaces', function() {
+      var ext = [nameConstraints([[4, [
+        {name: 'organizationName', value: 'Good Inc'}]]])];
+      ASSERT.equal(verifyLeaf(ext, dn('leaf', 'good inc'), []), true);
+      ASSERT.equal(verifyLeaf(ext, dn('leaf', ' Good \t INC '), []), true);
+      ASSERT.equal(getError(function() {
+        verifyLeaf(ext, dn('leaf', 'Good Inc.'), []);
+      }).nameType, 'directoryName');
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([], [[4, [
+          {name: 'organizationName', value: 'Evil'}]]])],
+        dn('leaf', 'EVIL'), []);
+      }).message, 'Certificate subject name is excluded by a name constraint.');
+    });
+
+    it('should compare directoryNames of different string types', function() {
+      // see GHSA-fx9c-v7fv-x2gr
+      // UniversalString (UCS-4) bytes of a string of BMP characters
+      function ucs4(str) {
+        var rval = '';
+        for(var i = 0; i < str.length; ++i) {
+          var c = str.charCodeAt(i);
+          rval += '\x00\x00' + String.fromCharCode(c >> 8, c & 0xff);
+        }
+        return rval;
+      }
+      function org(value, type) {
+        return [{name: 'organizationName', value: value, valueTagClass: type},
+          {name: 'commonName', value: 'leaf'}];
+      }
+      function excluded(value) {
+        return [nameConstraints([], [[4, [{
+          name: 'organizationName', value: value, valueTagClass: ASN1.Type.UTF8
+        }]]])];
+      }
+      var isExcluded = /excluded by a name constraint/;
+      ASSERT.ok(isExcluded.test(getError(function() {
+        verifyLeaf(excluded('Evil'), org(ucs4('Evil'), 28), []);
+      }).message));
+      ASSERT.ok(isExcluded.test(getError(function() {
+        verifyLeaf(excluded('\u00c9vil'), org('\u00c9vil', ASN1.Type.BMPSTRING),
+          []);
+      }).message));
+      // TeletexString, read as Latin-1
+      ASSERT.ok(isExcluded.test(getError(function() {
+        verifyLeaf(excluded('\u00c9vil'), org('\xc9vil', 20), []);
+      }).message));
+      ASSERT.ok(isExcluded.test(getError(function() {
+        verifyLeaf(excluded('\u00c9vil'), org('\u00c9vil', ASN1.Type.UTF8),
+          []);
+      }).message));
+      // values that can't be decoded fail closed
+      ASSERT.equal(getError(function() {
+        verifyLeaf(excluded('Evil'), org('\x00\x00\x00Evil', 28), []);
+      }).error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'evil.com']])],
+        org('\x00\x00\x00Evil', 28), []), true);
+      // a host name common name in a UniversalString
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[2, '.example.com']])],
+          [{name: 'commonName', value: ucs4('evil.com'), valueTagClass: 28}],
+          []);
+      }).nameValue, 'evil.com');
+      // permitted names in other string types
+      var permitted = [nameConstraints([[4, [{name: 'organizationName',
+        value: 'Caf\u00e9', valueTagClass: ASN1.Type.UTF8}]]])];
+      ASSERT.equal(verifyLeaf(permitted, org(ucs4('Caf\u00e9'), 28), []), true);
+      ASSERT.equal(verifyLeaf(permitted,
+        org('Caf\u00e9', ASN1.Type.BMPSTRING), []), true);
+      ASSERT.equal(verifyLeaf(permitted,
+        org('CAF\u00e9', ASN1.Type.UTF8), []), true);
+    });
+
+    it('should fail closed on URIs that URL parsers read differently',
+      function() {
+        // see GHSA-fx9c-v7fv-x2gr
+        function uri(value) {
+          return [san([{type: 6, value: value}])];
+        }
+        var permitted = [nameConstraints([[6, 'good.com']])];
+        var excluded = [nameConstraints([], [[6, 'evil.com']])];
+        var values = ['http://evil.com\\@good.com/', 'http://ev%69l.com/',
+          'http://ev\til.com/', 'http://evil.com\\'];
+        for(var i = 0; i < values.length; ++i) {
+          ASSERT.equal(getError(function() {
+            verifyLeaf(excluded, dn('leaf'), uri(values[i]));
+          }).error, PKI.certificateError.unsupported_certificate);
+        }
+        ASSERT.equal(getError(function() {
+          verifyLeaf(permitted, dn('leaf'), uri(values[0]));
+        }).error, PKI.certificateError.unsupported_certificate);
+        ASSERT.equal(
+          verifyLeaf(permitted, dn('leaf'), uri('http://good.com/')), true);
+        ASSERT.equal(verifyLeaf(permitted, dn('leaf'),
+          uri('https://us%40er@GOOD.com:8443/a\\b')), true);
+      });
+
+    it('should check rfc822Name subtrees for a host', function() {
+      ASSERT.equal(verifyLeaf([nameConstraints([[1, '@example.com']])],
+        dn('leaf'), [san([{type: 1, value: 'u@example.com'}])]), true);
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([], [[1, '@evil.com']])],
+          dn('leaf'), [san([{type: 1, value: 'u@EVIL.com'}])]);
+      }).nameValue, 'u@EVIL.com');
+    });
+
+    it('should fail closed on names that cannot be checked', function() {
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([], [[1, '.evil.com']])],
+          dn('leaf'), [san([{type: 1, value: 'a.evil.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.nameType, 'rfc822Name');
+      err = getError(function() {
+        verifyLeaf([nameConstraints([], [[6, '.evil.com']])],
+          dn('leaf'), [san([{type: 6, value: 'urn:uuid:1234'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.nameType, 'uniformResourceIdentifier');
+      // but not when there are no subtrees of the name's type
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, '.evil.com']])],
+        dn('leaf'), [san([{type: 6, value: 'urn:uuid:1234'}])]), true);
+    });
+
+    it('should compare host names without a trailing dot', function() {
+      // see GHSA-g43v-85q5-vxpx and PoC in /tests/pocs/
+      function excluded(subtrees, leafSubject, altNames) {
+        return getError(function() {
+          verifyLeaf([nameConstraints([], subtrees)], leafSubject,
+            altNames ? [san(altNames)] : []);
+        });
+      }
+      var message =
+        'Certificate subject name is excluded by a name constraint.';
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('leaf'),
+        [{type: 2, value: 'evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('leaf'),
+        [{type: 2, value: 'www.evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[1, 'evil.com']], dn('leaf'),
+        [{type: 1, value: 'a@evil.com.'}]).message, message);
+      ASSERT.equal(excluded([[6, '.evil.com']], dn('leaf'),
+        [{type: 6, value: 'https://www.evil.com./'}]).message, message);
+      // a commonName checked as a dNSName (no dNSName subjectAltName)
+      ASSERT.equal(excluded([[2, 'evil.com']], dn('evil.com.'), null).message,
+        message);
+      // a base with a trailing dot
+      ASSERT.equal(excluded([[2, 'evil.com.']], dn('leaf'),
+        [{type: 2, value: 'evil.com'}]).message, message);
+      // valid names are still accepted
+      ASSERT.equal(verifyLeaf([nameConstraints([[2, 'example.com']])],
+        dn('leaf'), [san([{type: 2, value: 'www.example.com.'}])]), true);
+      ASSERT.equal(verifyLeaf([nameConstraints([], [[2, 'evil.com']])],
+        dn('leaf'), [san([{type: 2, value: 'good.com.'}])]), true);
+    });
+
+    it('should fail closed on host names with extra dots', function() {
+      // see GHSA-g43v-85q5-vxpx and PoC in /tests/pocs/
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([], [[2, 'evil.com']])],
+          dn('leaf'), [san([{type: 2, value: 'evil.com..'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.nameType, 'dNSName');
+      // a base of '.' would otherwise permit any name
+      err = getError(function() {
+        verifyLeaf([nameConstraints([[2, '.']])],
+          dn('leaf'), [san([{type: 2, value: 'www.example.com'}])]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+    });
+
+    it('should check wildcard dNSNames against excluded subtrees', function() {
+      // see GHSA-v534-89xw-5wvm and PoC in /tests/pocs/
+      var exclude = [nameConstraints([], [[2, 'bank.example.com']])];
+      function dnsName(value) {
+        return [san([{type: 2, value: value}])];
+      }
+      function excluded(leafSubject, leafExtensions) {
+        return getError(function() {
+          verifyLeaf(exclude, leafSubject, leafExtensions);
+        }).message;
+      }
+      var message =
+        'Certificate subject name is excluded by a name constraint.';
+      ASSERT.equal(excluded(dn('leaf'), dnsName('*.example.com')), message);
+      ASSERT.equal(excluded(dn('leaf'), dnsName('ba*.example.com')), message);
+      ASSERT.equal(excluded(dn('leaf'), dnsName('*.bank.example.com')),
+        message);
+      // a wildcard commonName checked as a dNSName
+      ASSERT.equal(excluded(dn('*.example.com'), []), message);
+      // wildcards that can't match the excluded name
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'), dnsName('*.other.com')),
+        true);
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'),
+        dnsName('*.www.example.com')), true);
+      ASSERT.equal(verifyLeaf(exclude, dn('leaf'), dnsName('www.example.com')),
+        true);
+      // permitted subtrees compare wildcards as written
+      var permit = [nameConstraints([[2, 'example.com']])];
+      ASSERT.equal(verifyLeaf(permit, dn('leaf'), dnsName('*.example.com')),
+        true);
+      ASSERT.equal(verifyLeaf(permit, dn('*.example.com'), []), true);
+      ASSERT.equal(getError(function() {
+        verifyLeaf([nameConstraints([[2, 'bank.example.com']])], dn('leaf'),
+          dnsName('*.example.com'));
+      }).message, 'Certificate subject name is not permitted by a name ' +
+        'constraint.');
+    });
+
+    it('should only scan long host names once', function() {
+      // see GHSA-54mv-5qqw-jjmg and PoC in /tests/pocs/
+      function _repeat(str, count) {
+        return new Array(count + 1).join(str);
+      }
+
+      // counts the characters that indexOf() may scan during verification
+      function _countScanned(cn, excluded) {
+        var ca = issue({
+          subject: dn('CA'), issuer: rootDn, ca: true,
+          extensions: [nameConstraints([], excluded)]
+        });
+        var leaf = issue({subject: dn(cn), issuer: dn('CA')});
+        var scanned = 0;
+        var indexOf = String.prototype.indexOf;
+        String.prototype.indexOf = function() {
+          scanned += this.length;
+          return indexOf.apply(this, arguments);
+        };
+        try {
+          ASSERT.equal(
+            PKI.verifyCertificateChain(caStore, [leaf, ca]), true);
+        } finally {
+          String.prototype.indexOf = indexOf;
+        }
+        return scanned;
+      }
+
+      var length = 10000;
+      var excluded = [];
+      for(var i = 0; i < 500; ++i) {
+        excluded.push([2, 'x']);
+      }
+      [
+        // many wildcard characters
+        {cn: _repeat('*', length) + '.example.com', excluded: [[2, 'x']]},
+        // many subtrees, without and with a wildcard
+        {cn: _repeat('a', length) + '.example.com', excluded: excluded},
+        {cn: '*.' + _repeat('a', length) + '.com', excluded: excluded}
+      ].forEach(function(test) {
+        // more than 5000000 if names are scanned for each character or subtree
+        var scanned = _countScanned(test.cn, test.excluded);
+        ASSERT.ok(scanned < 20 * length, 'scanned ' + scanned);
+      });
+    });
+
+    describe('directoryNames with multi-valued RDNs', function() {
+      // see GHSA-cr65-7wx4-q5vw
+      // creates a name from an array of RDNs, that are arrays of
+      // [short name, value]
+      function _name(rdns) {
+        return ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+          rdns.map(function(rdn) {
+            return ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SET, true,
+              rdn.map(function(attr) {
+                var name = PKI.distinguishedNameToAsn1(
+                  {attributes: [{type: PKI.oids[
+                    {O: 'organizationName', OU: 'organizationalUnitName',
+                      CN: 'commonName'}[attr[0]]], value: attr[1]}]});
+                return name.value[0].value[0];
+              }));
+          }));
+      }
+
+      var subtree = function(tag, rdns) {
+        return ASN1.create(ASN1.Class.CONTEXT_SPECIFIC, tag, true, [
+          ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true, [
+            ASN1.create(
+              ASN1.Class.CONTEXT_SPECIFIC, 4, true, [_name(rdns)])
+          ])
+        ]);
+      };
+
+      // verifies a certificate with a subject under a CA with one subtree
+      function _verify(tag, base, subject) {
+        var ca = issue({
+          subject: dn('CA'), issuer: rootDn, ca: true, extensions: [{
+            id: '2.5.29.30',
+            value: ASN1.create(ASN1.Class.UNIVERSAL, ASN1.Type.SEQUENCE, true,
+              [subtree(tag, base)])
+          }]
+        });
+        var leaf = PKI.certificateToAsn1(
+          issue({subject: dn('leaf'), issuer: dn('CA')}));
+        // change the subject and sign again
+        var tbs = leaf.value[0];
+        tbs.value[5] = _name(subject);
+        var md = MD.sha256.create();
+        md.update(ASN1.toDer(tbs).getBytes());
+        leaf.value[2].value = '\x00' + keys.privateKey.sign(md);
+        leaf = PKI.certificateFromAsn1(
+          ASN1.fromDer(ASN1.toDer(leaf).getBytes()));
+        try {
+          return PKI.verifyCertificateChain(caStore, [leaf, ca]);
+        } catch(e) {
+          ASSERT.equal(e.error, PKI.certificateError.bad_certificate);
+          ASSERT.equal(e.nameType, 'directoryName');
+          return false;
+        }
+      }
+
+      var O = ['O', 'Good'];
+      var OU = ['OU', 'Sales'];
+      var CN = ['CN', 'leaf'];
+
+      it('should check permitted subtrees', function() {
+        // same RDNs, in any order and with any case
+        ASSERT.equal(_verify(0, [[O]], [[O], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O], [OU]], [[O], [OU], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, OU], [CN]]), true);
+        ASSERT.equal(_verify(0, [[O, OU]], [[OU, O], [CN]]), true);
+        ASSERT.equal(
+          _verify(0, [[O, OU]], [[['OU', 'SALES'], O], [CN]]), true);
+        // other attributes in an RDN
+        ASSERT.equal(_verify(0, [[O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, O], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O, ['OU', 'x']]]), false);
+        // other RDN boundaries
+        ASSERT.equal(_verify(0, [[O], [OU]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(0, [[O, OU]], [[O], [OU], [CN]]), false);
+      });
+
+      it('should check excluded subtrees', function() {
+        ASSERT.equal(_verify(1, [[O]], [[O], [CN]]), false);
+        ASSERT.equal(_verify(1, [[O, OU]], [[O, OU], [CN]]), false);
+        // in any order
+        ASSERT.equal(_verify(1, [[O, OU]], [[OU, O], [CN]]), false);
+        // with more attributes
+        ASSERT.equal(_verify(1, [[O]], [[O, OU], [CN]]), false);
+        ASSERT.equal(_verify(1, [[O]], [[OU, O], [CN]]), false);
+        // others
+        ASSERT.equal(_verify(1, [[O, OU]], [[O], [CN]]), true);
+        ASSERT.equal(_verify(1, [[O]], [[['O', 'x']], [CN]]), true);
+        ASSERT.equal(_verify(1, [[O]], [[OU], [O], [CN]]), true);
+      });
+
+      it('should not change parsed attributes', function() {
+        var attributes = PKI.RDNAttributesAsArray(_name([[O, OU], [CN]]));
+        ASSERT.deepEqual(Object.keys(attributes), ['0', '1', '2']);
+        ASSERT.deepEqual(attributes.map(function(attr) {
+          return attr.shortName + '=' + attr.value;
+        }), ['O=Good', 'OU=Sales', 'CN=leaf']);
+      });
+    });
+
+    it('should check every subjectAltName extension', function() {
+      var ca = issue({
+        subject: dn('CA'), issuer: rootDn, ca: true, raw: true,
+        extensions: [nameConstraints([[2, '.example.com']])]
+      });
+      var leaf = issue({subject: dn('leaf'), issuer: dn('CA'), raw: true,
+        extensions: [san([{type: 2, value: 'www.example.com'}]),
+          san([{type: 2, value: 'evil.com'}])]});
+      ASSERT.equal(getError(function() {
+        PKI.verifyCertificateChain(caStore, [leaf, ca]);
+      }).nameValue, 'evil.com');
+    });
+
+    it('should check names in the deprecated subjectAltName extension',
+      function() {
+        // see GHSA-3749-gxg9-4qm7 and PoC in /tests/pocs/
+        function oldSan(altNames) {
+          return {id: '2.5.29.7', altNames: altNames};
+        }
+        var permitted = [nameConstraints([[2, '.example.com']])];
+        // 2.5.29.7 before 2.5.29.17: getExtension() returns evil.com
+        var leaf = issue({subject: dn('leaf'), issuer: dn('CA'),
+          extensions: [oldSan([{type: 2, value: 'evil.com'}]),
+            san([{type: 2, value: 'www.example.com'}])]});
+        ASSERT.equal(
+          leaf.getExtension('subjectAltName').altNames[0].value, 'evil.com');
+        ASSERT.equal(getError(function() {
+          verifyLeaf(permitted, dn('leaf'), leaf.extensions);
+        }).nameValue, 'evil.com');
+        // only 2.5.29.7, with a host name common name
+        ASSERT.equal(getError(function() {
+          verifyLeaf(permitted, dn('www.example.com'),
+            [oldSan([{type: 2, value: 'evil.com'}])]);
+        }).nameValue, 'evil.com');
+        // excluded name only in 2.5.29.7
+        ASSERT.equal(getError(function() {
+          verifyLeaf([nameConstraints([], [[2, 'evil.com']])], dn('leaf'),
+            [oldSan([{type: 2, value: 'evil.com'}])]);
+        }).nameValue, 'evil.com');
+        // a dNSName in 2.5.29.7 doesn't stop the common name check
+        ASSERT.equal(getError(function() {
+          verifyLeaf(permitted, dn('evil.com'),
+            [oldSan([{type: 2, value: 'www.example.com'}])]);
+        }).nameValue, 'evil.com');
+        ASSERT.equal(verifyLeaf(permitted, dn('leaf'),
+          [oldSan([{type: 2, value: 'www.example.com'}])]), true);
+      });
+
+    it('should parse an invalid nameConstraints extension', function() {
+      var ext = {id: '2.5.29.30', value: ASN1.create(
+        ASN1.Class.UNIVERSAL, ASN1.Type.OCTETSTRING, false, 'junk')};
+      var ca = issue({
+        subject: dn('CA'), issuer: rootDn, ca: true, extensions: [ext]
+      });
+      ASSERT.equal(ca.getExtension('nameConstraints').permittedSubtrees,
+        undefined);
+      var leaf = issue({subject: dn('leaf'), issuer: dn('CA')});
+      var err = getError(function() {
+        PKI.verifyCertificateChain(caStore, [leaf, ca]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.message,
+        'Certificate name constraint could not be parsed.');
+    });
+
+    it('should limit the work done to check name constraints', function() {
+      // like OpenSSL, at most 2^20 name and subtree comparisons
+      function names(n, type, prefix) {
+        var rval = [];
+        for(var i = 0; i < n; ++i) {
+          rval.push(type === 'san' ?
+            {type: 2, value: prefix + i + '.example.com'} :
+            [2, prefix + i + '.evil.com']);
+        }
+        return rval;
+      }
+      var err = getError(function() {
+        verifyLeaf([nameConstraints([], names(1024, 'nc', 'x'))],
+          dn('leaf'), [san(names(1024, 'san', 'n'))]);
+      });
+      ASSERT.equal(err.error, PKI.certificateError.unsupported_certificate);
+      ASSERT.equal(err.message,
+        'Certificate name constraints require too many checks.');
+      ASSERT.equal(verifyLeaf([nameConstraints([], names(500, 'nc', 'x'))],
+        dn('leaf'), [san(names(500, 'san', 'n'))]), true);
+    });
+
+    it('should verify chains without nameConstraints as before', function() {
+      ASSERT.equal(verifyLeaf([], dn('anything', 'Any'),
+        [san([{type: 2, value: 'evil.com'}, {type: 7, ip: '192.168.1.1'},
+          {type: 1, value: 'a@b.c'}])]), true);
+    });
+  });
+
   // TODO: add sha-512 and sha-256 fingerprint tests
 
   describe('public key fingerprints', function() {
